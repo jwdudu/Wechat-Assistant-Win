@@ -15,7 +15,8 @@
 | 关键词检索 | `search` | 查全文索引，覆盖客户端本地保留的全部历史 |
 | 导出 | `export` | TXT 或 JSON，可带附件路径 |
 | 图片解密 | `image-key` / `decrypt-image` | 从本机配置推导图片密钥，把 `.dat` 解成可看的 JPG |
-| 语音转写 | `read --transcribe-voice` | 读出 SILK、解码、交给本机 SenseVoice |
+| 语音转写 | `read --transcribe-voice` | 读出 SILK、解码、交给本机 SenseVoice，文字接在语音行后 |
+| 语音导出 | `read --save-voice` | 同一批语音解成可播放的 WAV，路径写进正文和 JSON |
 | 公众号正文 | `read --fetch-articles` | 把聊天里的文章卡片存成 Markdown |
 
 ## 工作原理与安全边界
@@ -81,15 +82,22 @@ py -3.13 -m venv .venv
 .\wechat.cmd --json sessions --limit 10               # 最近 10 个会话
 .\wechat.cmd --json read --user "群名或联系人" --limit 50
 .\wechat.cmd --json read --user "某某" --limit 300 --oldest-first
+.\wechat.cmd --json read --user "某某" --since "2026-11-23" --until "2026-11-23 23:59"
 .\wechat.cmd search --keyword "关键词" --days 180      # 翻更早的历史
+.\wechat.cmd search --keyword "话题" --context 20      # 连前后各 20 条一起取
 .\wechat.cmd search --keyword "关键词" --deep           # 索引缺失时补解码正文
 .\wechat.cmd export --user "精确会话名" --limit 100 --output ".\会话.txt"
 .\wechat.cmd export --user "群名" --decrypt-images --output ".\群聊.json" --json
+.\wechat.cmd read --user "某某" --transcribe-voice --save-voice ".\语音\"   # 语音转文字 + 存 WAV
 ```
+
+语音行会长这样：`[语音] 24秒（语音文件：.\语音\20261126_130633_17003.wav）: 转写出来的话`。WAV 可以直接双击播放，不需要 ASR 服务；转写需要本机 SenseVoice 在跑。
 
 要点：
 
 - `--user` 的名字匹配会先做 NFKC 折叠并忽略空格、表情、大小写，手打走形也能命中；归一化后仍有多个候选时才需要人工选定。
+- `search` 命中很少时会自动用词的片段（二字、三字）补充检索，结果里的 `expanded_terms` 列出实际用过的补充词，`hits[].matched` 标明每条来自哪个词。用户记的是结论、聊天里写的是别的措辞时，这条能把整段对话找回来。
+- `read` 只覆盖最近 N 条。要找某段旧对话，先用 `search`，不要用 `read` 的窗口下结论。
 - `--json` 加在子命令前，输出结构化结果，便于后续处理。
 - 每次导出请给新的目标文件或图片目录，避免覆盖上一次的结果。
 
@@ -97,7 +105,7 @@ py -3.13 -m venv .venv
 
 | 内容 | 路径 |
 |---|---|
-| 加密配置 | `%LOCALAPPDATA%\wechat-chat-assistant-windows\config.dpapi` |
+| 加密配置 | `%LOCALAPPDATA%\wechat-chat-assistant-windows\config.dpapi`，找不到时自动退到 `%USERPROFILE%\AppData\Local\` 同名路径和项目目录（应对沙箱/打包进程） |
 | 导出文件默认目录 | `~\Documents\wechat_chat_exports\` |
 | 多账号 | 用 `--config` 指定独立配置文件，后续命令保持一致 |
 | 多账号数据根 | 环境变量 `WECHAT_FILES_ROOT` 指向含各账号的 `xwechat_files` |
@@ -120,7 +128,10 @@ py -3.13 -m venv .venv
 PATH 里的 `ffmpeg` 需要带 `libx265`。可以用 `ffmpeg -hide_banner -encoders | findstr libx265` 自查。
 
 **语音转写没结果**
-需要本机 SenseVoice 在跑。服务不可达时该条会跳过并提示，不影响其余导出。
+需要本机 SenseVoice 在跑。服务不可达时该条会跳过并提示，不影响其余导出，也不影响 `--save-voice` 的 WAV 落盘。
+
+**想听语音原声**
+加 `--save-voice`，语音会解成 16k 单声道 WAV，路径写在正文行尾和 JSON 的 `detail.voice_path`。这一步纯本地解码，不依赖识别服务。
 
 ## 项目结构
 

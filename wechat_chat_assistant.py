@@ -49,11 +49,48 @@ DEFAULT_EXPORT_DIR = DOCUMENTS / "wechat_chat_exports"
 REQUIRED_DBS = ("session.db", "contact.db", "message_0.db")
 
 
+CONFIG_DIR_NAME = "wechat-chat-assistant-windows"
+CONFIG_FILE_NAME = "config.dpapi"
+
+
+def config_candidates() -> list[tuple[Path, str]]:
+    """Every place config.dpapi may live, in priority order.
+
+    A sandboxed or packaged host rewrites LOCALAPPDATA to
+    %LOCALAPPDATA%\\Packages\\<package>\\AC\\#!sandbox.{guid}. The config written
+    from a normal terminal sits in the real profile, so keep looking there
+    instead of reporting the tool as not initialized.
+    """
+    items: list[tuple[Path, str]] = []
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        items.append((Path(local) / CONFIG_DIR_NAME / CONFIG_FILE_NAME, "LOCALAPPDATA default"))
+    profile = os.environ.get("USERPROFILE", "")
+    if profile:
+        items.append((Path(profile) / "AppData" / "Local" / CONFIG_DIR_NAME / CONFIG_FILE_NAME,
+                      "USERPROFILE fallback (sandboxed or empty LOCALAPPDATA)"))
+    items.append((Path(__file__).resolve().parent / CONFIG_FILE_NAME, "project directory"))
+    return items
+
+
 def default_config_file() -> Path:
     override = os.environ.get("WECHAT_CHAT_CONFIG")
     if override:
         return Path(override)
-    return Path(os.environ["LOCALAPPDATA"]) / "wechat-chat-assistant-windows" / "config.dpapi"
+    candidates = config_candidates()
+    for candidate, _ in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0][0]
+
+
+def config_source_label(path: Path) -> str:
+    if os.environ.get("WECHAT_CHAT_CONFIG"):
+        return "WECHAT_CHAT_CONFIG"
+    for candidate, label in config_candidates():
+        if candidate == path:
+            return label
+    return "explicit --config"
 
 
 def data_roots() -> list[Path]:
@@ -629,6 +666,24 @@ def normalize_query(text: str) -> str:
     return "".join(char for char in folded if char.isalnum())
 
 
+def keyword_variants(keyword: str, limit: int = 5) -> list[str]:
+    """Shorter probes tried when a phrase has no literal match in the history.
+
+    A chat says 「你发情感类的更好」, not 「情感博主」; probing the two-character
+    pieces finds the conversation without asking the caller to guess the wording.
+    """
+    compact = "".join(char for char in keyword if char.isalnum())
+    if len(compact) < 4:
+        return []
+    probes: list[str] = []
+    for size in (2, 3):
+        for index in range(0, len(compact) - size + 1):
+            piece = compact[index:index + size]
+            if piece not in probes:
+                probes.append(piece)
+    return probes[:limit]
+
+
 def find_session(
     query: str,
     session_rows: list[dict],
@@ -1171,6 +1226,61 @@ def post_multipart(url: str, fields: dict[str, str], filename: str, payload: byt
         return json.loads(response.read().decode("utf-8"))
 
 
+def load_voice_blobs(media_dbs: list[Database], session_username: str, server_ids: list[str]) -> dict[str, bytes]:
+    """SILK payloads for the given messages; every media shard keeps its own Name2Id."""
+    name = session_username.replace("'", "''")
+    blobs: dict[str, bytes] = {}
+    for media_db in media_dbs:
+        wanted = [sid for sid in server_ids if sid not in blobs]
+        if not wanted:
+            break
+        found = run_sql(media_db, f"SELECT rowid FROM Name2Id WHERE user_name='{name}'")
+        if not found:
+            continue
+        chat_id = to_int(found[0].get("rowid"))
+        for start in range(0, len(wanted), 200):
+            chunk = ",".join(str(int(value)) for value in wanted[start:start + 200])
+            for row in run_sql(
+                media_db,
+                f"SELECT svr_id, hex(voice_data) AS data FROM VoiceInfo "
+                f"WHERE chat_name_id={chat_id} AND svr_id IN ({chunk})",
+            ):
+                blobs[str(row["svr_id"])] = bytes.fromhex(row.get("data") or "")
+    return blobs
+
+
+def export_message_voices(
+    messages: list[dict], media_dbs: list[Database], session_username: str, out_dir: Path
+) -> tuple[int, int]:
+    """Decode SILK voice samples to WAV files the user can play, and link them in the text."""
+    voices = [m for m in messages if m["kind"] == "voice" and to_int(m.get("server_id"))]
+    if not voices:
+        return 0, 0
+    out_dir.mkdir(parents=True, exist_ok=True)
+    blobs = load_voice_blobs(media_dbs, session_username, [str(m["server_id"]) for m in voices])
+    done = failed = 0
+    for message in voices:
+        detail = message.setdefault("detail", {})
+        digits = re.sub(r"\D", "", message.get("time") or "") or "00000000000000"
+        target = out_dir / f"{digits[:8]}_{digits[8:]}_{message['local_id']}.wav"
+        if not (target.exists() and target.stat().st_size > 44):
+            data = blobs.get(str(message["server_id"]))
+            if not data:
+                detail["voice_error"] = "voice data not in media db"
+                failed += 1
+                continue
+            try:
+                target.write_bytes(silk_to_wav(data))
+            except (OSError, ValueError, RuntimeError) as exc:
+                detail["voice_error"] = str(exc)
+                failed += 1
+                continue
+        detail["voice_path"] = str(target)
+        message["text"] = f"{message['text']}（语音文件：{target}）"
+        done += 1
+    return done, failed
+
+
 class VoiceTranscriber:
     """Transcribe voice messages from media_N.db via a local SenseVoice API, with a JSON cache."""
 
@@ -1197,26 +1307,7 @@ class VoiceTranscriber:
         return cached is None or str(cached.get("error") or "").startswith("voice data not in")
 
     def _voice_blobs(self, server_ids: list[str]) -> dict[str, bytes]:
-        # 每个 media 分片有自己的 Name2Id，会话编号要分库查
-        name = self.session_username.replace("'", "''")
-        blobs: dict[str, bytes] = {}
-        for media_db in self.media_dbs:
-            wanted = [sid for sid in server_ids if sid not in blobs]
-            if not wanted:
-                break
-            found = run_sql(media_db, f"SELECT rowid FROM Name2Id WHERE user_name='{name}'")
-            if not found:
-                continue
-            chat_id = to_int(found[0].get("rowid"))
-            for start in range(0, len(wanted), 200):
-                chunk = ",".join(str(int(value)) for value in wanted[start:start + 200])
-                for row in run_sql(
-                    media_db,
-                    f"SELECT svr_id, hex(voice_data) AS data FROM VoiceInfo "
-                    f"WHERE chat_name_id={chat_id} AND svr_id IN ({chunk})",
-                ):
-                    blobs[str(row["svr_id"])] = bytes.fromhex(row.get("data") or "")
-        return blobs
+        return load_voice_blobs(self.media_dbs, self.session_username, server_ids)
 
     def _transcribe(self, data: bytes) -> dict:
         try:
@@ -1779,7 +1870,7 @@ def command_doctor(args: argparse.Namespace) -> None:
         shards = [p for p in (path / "message").glob("message_*.db") if MESSAGE_SHARD_RE.fullmatch(p.name)]
         print(f"account {index}: {display_path(path, args.show_paths)} ({len(shards)} message shards)")
     print(f"config: {display_path(args.config.expanduser(), args.show_paths)}")
-    print("config_source: " + ("WECHAT_CHAT_CONFIG" if os.environ.get("WECHAT_CHAT_CONFIG") else "LOCALAPPDATA default"))
+    print("config_source: " + config_source_label(args.config.expanduser()))
     print(f"local_app_data: {os.environ.get('LOCALAPPDATA', '')}")
     print(f"config_parent_exists: {args.config.expanduser().parent.exists()}")
     if args.config.expanduser().exists():
@@ -1866,13 +1957,18 @@ def command_sessions(args: argparse.Namespace) -> None:
     print_table(rows, ["time", "display", "username", "message_db", "summary"])
 
 
-def collect_message_rows(env: dict, session: dict, limit: int) -> list[dict]:
+def collect_message_rows(env: dict, session: dict, limit: int, since: int = 0, until: int = 0) -> list[dict]:
     """Raw rows for one session, newest first, including full-text-index fallback rows."""
     message_db_names = [name for name in session["message_db"].split(",") if name]
     if not message_db_names:
         raise SystemExit(f"Session has no message table: {session['username']}")
 
     table = msg_table_name(session["username"])
+    window = ""
+    if since:
+        window += f" AND create_time >= {int(since)}"
+    if until:
+        window += f" AND create_time <= {int(until)}"
     rows = []
     for message_db_name in message_db_names:
         if message_db_name == FTS_DB_NAME:
@@ -1892,6 +1988,7 @@ def collect_message_rows(env: dict, session: dict, limit: int) -> list[dict]:
                    hex(source) AS source_hex,
                    hex(packed_info_data) AS packed_info_hex
             FROM {quote_identifier(table)}
+            WHERE 1 = 1{window}
             ORDER BY sort_seq DESC, create_time DESC
             LIMIT {int(limit)}
             """,
@@ -1910,6 +2007,8 @@ def collect_message_rows(env: dict, session: dict, limit: int) -> list[dict]:
                 env["fts_db"], env["fts_sessions"][session["username"]], env["fts_since"], int(limit)
             )
             if (row["local_id"], row["create_time"]) not in seen
+            and (not since or to_int(row["create_time"]) >= int(since))
+            and (not until or to_int(row["create_time"]) <= int(until))
         )
     rows.sort(key=lambda row: (int(row.get("sort_seq") or 0), int(row.get("create_time") or 0)), reverse=True)
     return rows[: int(limit)]
@@ -1924,7 +2023,16 @@ def command_messages(args: argparse.Namespace) -> None:
         include_empty=False,
     )
     session = find_session(args.user, session_rows)
-    rows = collect_message_rows(env, session, int(args.limit))
+    since = int(getattr(args, "since", 0) or 0)
+    until = int(getattr(args, "until", 0) or 0)
+    if since and until and until < since:
+        since, until = until, since
+    limit = int(args.limit) if args.limit else (5000 if (since or until) else 50)
+    rows = collect_message_rows(env, session, limit, since, until)
+    if not rows and (since or until):
+        low = format_time(since) if since else "earliest"
+        high = format_time(until) if until else "now"
+        print(f"No messages between {low} and {high} in {session['display']}", file=sys.stderr)
     if args.oldest_first:
         rows = list(reversed(rows))
 
@@ -1944,6 +2052,19 @@ def command_messages(args: argparse.Namespace) -> None:
         decryptor = ImageDecryptor(env["account_dir"], env["image_key"])
         done, failed = export_message_images(messages, decryptor, image_dir)
         print(f"Images: {done} written to {image_dir}, {failed} failed", file=sys.stderr)
+    if args.save_voice is not None:
+        if args.save_voice:
+            voice_dir = Path(args.save_voice).expanduser()
+        elif args.output:
+            voice_dir = args.output.expanduser().with_name(args.output.stem + "_voice")
+        else:
+            safe_name = re.sub(r"[^\w.@-]+", "_", session["username"], flags=re.UNICODE).strip("_")
+            voice_dir = DEFAULT_EXPORT_DIR / f"{safe_name}_voice"
+        if not env.get("media_dbs"):
+            print("Voice files: skipped, no media_N.db key", file=sys.stderr)
+        else:
+            done, failed = export_message_voices(messages, env["media_dbs"], session["username"], voice_dir)
+            print(f"Voice files: {done} written to {voice_dir}, {failed} failed", file=sys.stderr)
     if args.transcribe_voice:
         if env.get("locked_media"):
             print("Voice: no key for " + ", ".join(env["locked_media"]) + "; voices stored there are skipped",
@@ -2180,6 +2301,11 @@ def command_search(args: argparse.Namespace) -> None:
     )
     sessions = [find_session(args.user, session_rows)] if args.user else session_rows
     since = int(time.time()) - int(args.days) * 86400 if args.days else 0
+    if getattr(args, "since", 0):
+        since = max(since, int(args.since))
+    until = int(getattr(args, "until", 0) or 0)
+    if since and until and until < since:
+        since, until = until, since
     if args.scan:
         scan = int(args.scan)
     elif args.deep:
@@ -2215,7 +2341,34 @@ def command_search(args: argparse.Namespace) -> None:
         found.sort(key=lambda hit: hit["create_time"], reverse=True)
         hits.extend(found[: int(args.limit)])
     hits.sort(key=lambda hit: hit["create_time"], reverse=True)
+    if until:
+        hits = [hit for hit in hits if int(hit["create_time"]) <= until]
     hits = hits[: int(args.limit)]
+    expanded_terms: list[str] = []
+    if len(hits) <= 2:
+        # A topic is rarely stated in the caller's own words: 「情感博主」 shows up
+        # once, while the conversation said 「情感类的更好」. Probe the pieces so a
+        # memory of the topic still reaches the whole exchange.
+        scope_users = {session["username"] for session in sessions} if args.user else None
+        seen = {(hit["create_time"], hit["local_id"]) for hit in hits}
+        extra: list[dict] = []
+        for variant in keyword_variants(keyword, 4):
+            probe = search_index(env, variant, since, max(int(args.limit), 10), scope_users)
+            fresh = [item for group in probe.values() for item in group
+                     if (item["create_time"], item["local_id"]) not in seen]
+            if not fresh:
+                continue
+            for item in fresh:
+                item["matched"] = variant
+                seen.add((item["create_time"], item["local_id"]))
+            extra.extend(fresh)
+            expanded_terms.append(variant)
+            if len(hits) + len(extra) >= int(args.limit):
+                break
+        if extra:
+            hits.extend(extra)
+            hits.sort(key=lambda item: item["create_time"], reverse=True)
+            hits = hits[: int(args.limit)]
     display_by_username = {row["username"]: row["display"] for row in session_rows}
     for hit in hits:
         hit["session"] = display_by_username.get(hit["username"], hit["username"] or "")
@@ -2225,6 +2378,7 @@ def command_search(args: argparse.Namespace) -> None:
 
     payload = {
         "keyword": keyword,
+        "expanded_terms": expanded_terms or None,
         "since": format_time(since) if since else None,
         "searched_sessions": scanned_sessions,
         "scanned_messages": scanned_messages,
@@ -2234,7 +2388,8 @@ def command_search(args: argparse.Namespace) -> None:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     scope = f"；时间范围自 {format_time(since)}" if since else "；时间范围为全文索引覆盖的全部历史"
-    print(f"关键词「{keyword}」命中 {len(hits)} 条；扫描 {scanned_sessions} 个会话 / {scanned_messages} 条消息{scope}")
+    note = f"（另用「{ '」「'.join(expanded_terms) }」补充检索）" if expanded_terms else ""
+    print(f"关键词「{keyword}」命中 {len(hits)} 条{note}；扫描 {scanned_sessions} 个会话 / {scanned_messages} 条消息{scope}")
     if not hits:
         print("没有命中。可以换更短的词、用 --deep 解码全部消息，或用 --days 放宽时间范围。")
         return
@@ -2483,6 +2638,17 @@ def load_environment(args: argparse.Namespace) -> dict:
     }
 
 
+def parse_day(value: str) -> int:
+    """Turn 2026-11-23 or 2026-11-23 12:46 into a local timestamp."""
+    text = str(value).strip().replace("/", "-")
+    for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return int(time.mktime(time.strptime(text, pattern)))
+        except ValueError:
+            continue
+    raise argparse.ArgumentTypeError(f"unrecognized date: {value} (use 2026-11-23 or 2026-11-23 12:46)")
+
+
 def positive_limit(value: str) -> int:
     number = int(value)
     if number <= 0:
@@ -2518,14 +2684,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     messages = subparsers.add_parser("messages", help="Show recent messages from one session")
     messages.add_argument("--user", required=True, help="Username or unique display-name fragment")
-    messages.add_argument("--limit", type=positive_limit, default=20)
+    messages.add_argument("--limit", type=positive_limit, default=None,
+                          help="How many messages; defaults to 20, or 5000 when --since/--until is given")
+    messages.add_argument("--since", type=parse_day, default=0, help="Start of the window: 2026-11-23 [12:46]")
+    messages.add_argument("--until", type=parse_day, default=0, help="End of the window: 2026-11-23 [23:59]")
     messages.add_argument("--oldest-first", action="store_true")
     messages.add_argument("--output", type=Path, help="Write output to a file")
     messages.set_defaults(func=command_messages)
 
     read = subparsers.add_parser("read", help="Alias for messages")
     read.add_argument("--user", required=True, help="Username or unique display-name fragment")
-    read.add_argument("--limit", type=positive_limit, default=50)
+    read.add_argument("--limit", type=positive_limit, default=None,
+                      help="How many messages; defaults to 50, or 5000 when --since/--until is given")
+    read.add_argument("--since", type=parse_day, default=0, help="Start of the window: 2026-11-23 [12:46]")
+    read.add_argument("--until", type=parse_day, default=0, help="End of the window: 2026-11-23 [23:59]")
     read.add_argument("--oldest-first", action="store_true")
     read.add_argument("--output", type=Path, help="Write output to a file")
     read.set_defaults(func=command_messages)
@@ -2534,6 +2706,8 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("--keyword", required=True, help="Text to look for (case-insensitive)")
     search.add_argument("--user", help="Limit to one session: username or display-name fragment")
     search.add_argument("--days", type=int, default=0, help="Only the last N days (default: all history)")
+    search.add_argument("--since", type=parse_day, default=0, help="Start of the window: 2026-11-23 [12:46]")
+    search.add_argument("--until", type=parse_day, default=0, help="End of the window: 2026-11-23 [23:59]")
     search.add_argument("--limit", type=positive_limit, default=50, help="Maximum hits to return")
     search.add_argument("--deep", action="store_true",
                         help="Decode every message of each session instead of the indexed history plus a recent tail")
@@ -2544,6 +2718,8 @@ def build_parser() -> argparse.ArgumentParser:
     export = subparsers.add_parser("export", help="Export one session to a text or JSON file")
     export.add_argument("--user", required=True, help="Username or unique display-name fragment")
     export.add_argument("--limit", type=positive_limit, default=10000)
+    export.add_argument("--since", type=parse_day, default=0, help="Start of the window: 2026-11-23 [12:46]")
+    export.add_argument("--until", type=parse_day, default=0, help="End of the window: 2026-11-23 [23:59]")
     export.add_argument("--output", type=Path, help="Destination file")
     export.set_defaults(func=command_export)
 
@@ -2562,6 +2738,14 @@ def build_parser() -> argparse.ArgumentParser:
             help="Transcribe voice messages via local SenseVoice ASR (cached)",
         )
         subparser.add_argument("--asr-url", default=DEFAULT_ASR_URL, help="SenseVoice /speech-to-text endpoint")
+        subparser.add_argument(
+            "--save-voice",
+            nargs="?",
+            const="",
+            default=None,
+            metavar="DIR",
+            help="Save voice messages as playable WAV files (default: <output>_voice next to the output)",
+        )
         subparser.add_argument(
             "--fetch-articles",
             nargs="?",
