@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 from contextlib import closing
 import binascii
 import hashlib
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -300,22 +302,71 @@ def load_optional_db(account_dir: Path, keys: dict[str, str], logical_name: str)
     return Database(logical_name=logical_name, path=path, key=keys[logical_name])
 
 
+def _query_readonly(path: Path, key: str, sql: str, parameters: tuple, suffix: str) -> list[dict]:
+    with closing(cipher.connect(path.resolve().as_uri() + suffix, uri=True)) as con:
+        con.execute(f'PRAGMA key="{key}"')
+        con.execute("PRAGMA cipher_compatibility=4")
+        con.execute("PRAGMA query_only=ON")
+        con.text_factory = lambda value: value.decode("utf-8", errors="replace")
+        con.row_factory = cipher.Row
+        return [dict(row) for row in con.execute(sql, parameters)]
+
+
+_READONLY_COPIES: dict[str, Path] = {}
+_COPY_ROOT: Path | None = None
+
+
+def _readonly_copy(db: Database) -> Path:
+    """Copy a database (plus WAL sidecars) to a private temp folder for reading."""
+    global _COPY_ROOT
+    source_key = str(db.path.resolve())
+    cached = _READONLY_COPIES.get(source_key)
+    if cached is not None and cached.exists():
+        return cached
+    if _COPY_ROOT is None:
+        _COPY_ROOT = Path(tempfile.mkdtemp(prefix="wechat-readonly-"))
+        atexit.register(shutil.rmtree, _COPY_ROOT, ignore_errors=True)
+    folder = _COPY_ROOT / hashlib.md5(source_key.encode("utf-8")).hexdigest()[:12]
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / db.path.name
+    shutil.copy2(db.path, target)
+    for sidecar in ("-wal", "-shm"):
+        side = db.path.with_name(db.path.name + sidecar)
+        if side.is_file():
+            try:
+                shutil.copy2(side, target.with_name(target.name + sidecar))
+            except OSError:
+                pass
+    _READONLY_COPIES[source_key] = target
+    return target
+
+
 def run_sql(db: Database, sql: str, parameters: tuple = ()) -> list[dict]:
+    """Read with decreasing privilege: read-only, immutable snapshot, then a temp copy.
+
+    The fallbacks matter because a read-only open still needs write access to the WAL
+    sidecar folder; sandboxed, elevated, or read-only-volume processes fail there with
+    "unable to open database file" even though the key and the file are fine.
+    """
     key = db.key
     if re.fullmatch(r"[0-9a-fA-F]{64}(?:[0-9a-fA-F]{32})?", key):
         key = f"x'{key}'"
     if not re.fullmatch(r"x'[0-9a-fA-F]{64}(?:[0-9a-fA-F]{32})?'", key):
         raise ValueError(f"{db.logical_name} 的凭据格式无效。")
+    errors: list[str] = []
+    for suffix in ("?mode=ro", "?immutable=1"):
+        try:
+            return _query_readonly(db.path, key, sql, parameters, suffix)
+        except cipher.DatabaseError as exc:
+            errors.append(f"{suffix}: {exc}")
     try:
-        with closing(cipher.connect(db.path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
-            con.execute(f'PRAGMA key="{key}"')
-            con.execute("PRAGMA cipher_compatibility=4")
-            con.execute("PRAGMA query_only=ON")
-            con.text_factory = lambda value: value.decode("utf-8", errors="replace")
-            con.row_factory = cipher.Row
-            return [dict(row) for row in con.execute(sql, parameters)]
-    except cipher.DatabaseError as exc:
-        raise RuntimeError(f"读取 {db.logical_name} 失败，请核对账号、凭据和数据库结构。") from exc
+        return _query_readonly(_readonly_copy(db), key, sql, parameters, "?mode=ro")
+    except (cipher.DatabaseError, OSError) as exc:
+        errors.append(f"copy: {exc}")
+    raise RuntimeError(
+        f"读取 {db.logical_name} 失败（已依次尝试只读、immutable 快照、临时副本）。"
+        f"请核对账号、凭据和数据库结构。原始错误: {errors[-1]}"
+    )
 
 
 def quote_identifier(name: str) -> str:
@@ -572,6 +623,12 @@ def build_session_rows(
     return rows
 
 
+def normalize_query(text: str) -> str:
+    """Fold a name for matching: NFKC, drop spaces and symbols, ignore case."""
+    folded = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    return "".join(char for char in folded if char.isalnum())
+
+
 def find_session(
     query: str,
     session_rows: list[dict],
@@ -580,18 +637,29 @@ def find_session(
     if len(exact) == 1:
         return exact[0]
 
-    query_lower = query.lower()
-    matches = [
-        row
-        for row in session_rows
-        if query_lower in row["username"].lower() or query_lower in row["display"].lower()
-    ]
-    if len(matches) == 1:
-        return matches[0]
+    needle = normalize_query(query)
+    if needle:
+        same = [
+            row
+            for row in session_rows
+            if needle in (normalize_query(row["username"]), normalize_query(row["display"]))
+        ]
+        if len(same) == 1:
+            return same[0]
+        matches = [
+            row
+            for row in session_rows
+            if needle in normalize_query(row["username"]) or needle in normalize_query(row["display"])
+        ]
+    else:
+        matches = [row for row in session_rows if query.strip().lower() in row["display"].lower()]
+
     if not matches:
         raise SystemExit(f"No session matched: {query}")
+    if len(matches) == 1:
+        return matches[0]
 
-    print("Multiple sessions matched. Use the username column with --user:\n", file=sys.stderr)
+    print("Multiple sessions matched. Repeat the command with the username column:\n", file=sys.stderr)
     print_table(matches[:20], ["time", "display", "username", "message_db", "summary"], file=sys.stderr)
     raise SystemExit(2)
 
@@ -1711,6 +1779,9 @@ def command_doctor(args: argparse.Namespace) -> None:
         shards = [p for p in (path / "message").glob("message_*.db") if MESSAGE_SHARD_RE.fullmatch(p.name)]
         print(f"account {index}: {display_path(path, args.show_paths)} ({len(shards)} message shards)")
     print(f"config: {display_path(args.config.expanduser(), args.show_paths)}")
+    print("config_source: " + ("WECHAT_CHAT_CONFIG" if os.environ.get("WECHAT_CHAT_CONFIG") else "LOCALAPPDATA default"))
+    print(f"local_app_data: {os.environ.get('LOCALAPPDATA', '')}")
+    print(f"config_parent_exists: {args.config.expanduser().parent.exists()}")
     if args.config.expanduser().exists():
         config = load_config(args.config.expanduser())
         account_dir = Path(config["account_dir"]).expanduser()
@@ -1746,6 +1817,7 @@ def command_doctor(args: argparse.Namespace) -> None:
             print("next_step: log in to the Windows desktop client or rerun init with --account-dir")
     else:
         print("config_status: missing")
+        print("config_hint: if the file exists elsewhere, pass --config <path>; a sandboxed or elevated process can resolve a different LOCALAPPDATA")
         if args.keys_file.expanduser().exists():
             print(f"import_candidate: {display_path(args.keys_file.expanduser(), args.show_paths)}")
             print("next_step: run init to import the local key file")
@@ -1794,15 +1866,8 @@ def command_sessions(args: argparse.Namespace) -> None:
     print_table(rows, ["time", "display", "username", "message_db", "summary"])
 
 
-def command_messages(args: argparse.Namespace) -> None:
-    env = load_environment(args)
-    session_rows = build_session_rows(
-        env["sessions"],
-        env["contacts"],
-        env["table_map"],
-        include_empty=False,
-    )
-    session = find_session(args.user, session_rows)
+def collect_message_rows(env: dict, session: dict, limit: int) -> list[dict]:
+    """Raw rows for one session, newest first, including full-text-index fallback rows."""
     message_db_names = [name for name in session["message_db"].split(",") if name]
     if not message_db_names:
         raise SystemExit(f"Session has no message table: {session['username']}")
@@ -1828,7 +1893,7 @@ def command_messages(args: argparse.Namespace) -> None:
                    hex(packed_info_data) AS packed_info_hex
             FROM {quote_identifier(table)}
             ORDER BY sort_seq DESC, create_time DESC
-            LIMIT {int(args.limit)}
+            LIMIT {int(limit)}
             """,
         )
         for row in db_rows:
@@ -1842,12 +1907,24 @@ def command_messages(args: argparse.Namespace) -> None:
         rows.extend(
             row
             for row in fts_message_rows(
-                env["fts_db"], env["fts_sessions"][session["username"]], env["fts_since"], int(args.limit)
+                env["fts_db"], env["fts_sessions"][session["username"]], env["fts_since"], int(limit)
             )
             if (row["local_id"], row["create_time"]) not in seen
         )
     rows.sort(key=lambda row: (int(row.get("sort_seq") or 0), int(row.get("create_time") or 0)), reverse=True)
-    rows = rows[: int(args.limit)]
+    return rows[: int(limit)]
+
+
+def command_messages(args: argparse.Namespace) -> None:
+    env = load_environment(args)
+    session_rows = build_session_rows(
+        env["sessions"],
+        env["contacts"],
+        env["table_map"],
+        include_empty=False,
+    )
+    session = find_session(args.user, session_rows)
+    rows = collect_message_rows(env, session, int(args.limit))
     if args.oldest_first:
         rows = list(reversed(rows))
 
@@ -1912,6 +1989,264 @@ def self_username(account_dir: Path) -> str:
     """The logged-in wxid, taken from ...\\wxid_xxx_abcd\\db_storage."""
     match = re.search(r"(wxid_[0-9A-Za-z]+)", str(account_dir))
     return match.group(1) if match else ""
+
+
+def trim_paths(text: str) -> str:
+    """Keep local attachment paths out of printed search results."""
+    return re.sub(r"[A-Za-z]:\\[^\s\n]+", "[文件]", text)
+
+
+def speaker_label(message: dict, session_username: str, owner: str = "") -> str:
+    username = message.get("sender_username") or ""
+    if owner and username == owner:
+        return "你"
+    sender = message.get("sender") or ""
+    if sender:
+        return sender
+    if username and username == session_username:
+        return "对方"
+    return "对方"
+
+
+def search_session_hits(
+    env: dict, session: dict, keyword: str, since: int, scan: int, context: int
+) -> tuple[list[dict], int]:
+    owner = self_username(env["account_dir"])
+    """Decode recent messages of one session and keep the ones whose text holds the keyword."""
+    needle = keyword.casefold()
+    rows = collect_message_rows(env, session, scan)
+    if since:
+        rows = [row for row in rows if int(row.get("create_time") or 0) >= since]
+    media = MediaIndex(env["account_dir"], session["username"])
+    pairs = [(row, decode_message(row, session["username"], env["contacts"], media)) for row in rows]
+    pairs.reverse()
+    hits: list[dict] = []
+    for index, (row, message) in enumerate(pairs):
+        text = message.get("text") or ""
+        if needle not in text.casefold():
+            continue
+        neighbours = pairs[max(0, index - context): index] + pairs[index + 1: index + 1 + context]
+        hits.append(
+            {
+                "session": session["display"],
+                "username": session["username"],
+                "time": message.get("time"),
+                "create_time": to_int(row.get("create_time")),
+                "local_id": to_int(row.get("local_id")),
+                "speaker": speaker_label(message, session["username"], owner),
+                "text": text,
+                "source": "message table",
+                "context": [
+                    {
+                        "time": neighbour.get("time"),
+                        "speaker": speaker_label(neighbour, session["username"], owner),
+                        "text": neighbour.get("text") or "",
+                    }
+                    for _, neighbour in neighbours
+                ],
+            }
+        )
+    return hits, len(pairs)
+
+
+def search_index(
+    env: dict, keyword: str, since: int, limit: int, usernames: set[str] | None = None
+) -> dict[str, list[dict]]:
+    """Keyword hits from the full-text index, grouped by session.
+
+    One query per index table: every extra SQLCipher connection re-derives the key
+    (PBKDF2, 256000 rounds), so per-session queries made a full scan take a minute.
+    """
+    fts_db = env.get("fts_db")
+    if fts_db is None:
+        return {}
+    names = {
+        to_int(row.get("rowid")): normalize_text(row.get("username"))
+        for row in run_sql(fts_db, "SELECT rowid, username FROM name2id")
+    }
+    owner = self_username(env["account_dir"])
+    filter_sql = ""
+    extra: tuple = ()
+    if usernames:
+        filter_sql = " AND n.username IN (" + ",".join("?" for _ in usernames) + ")"
+        extra = tuple(sorted(usernames))
+    results: dict[str, list[dict]] = {}
+    for index in range(4):
+        try:
+            rows = run_sql(
+                fts_db,
+                f"""
+                SELECT f.acontent, f.message_local_id, f.create_time, f.sender_id, n.username AS username
+                FROM message_fts_v4_{index} f
+                JOIN name2id n ON n.rowid = f.session_id
+                WHERE f.create_time >= ? AND f.acontent LIKE ?{filter_sql}
+                ORDER BY f.create_time DESC
+                LIMIT {int(limit)}
+                """,
+                (int(since), f"%{keyword}%") + extra,
+            )
+        except RuntimeError:
+            continue
+        for row in rows:
+            username = normalize_text(row.get("username"))
+            sender_username = names.get(to_int(row.get("sender_id")), "")
+            if owner and sender_username == owner:
+                speaker = "你"
+            elif sender_username:
+                speaker = resolve_display(sender_username, env["contacts"])
+            else:
+                speaker = "对方"
+            results.setdefault(username, []).append(
+                {
+                    "session": "",
+                    "username": username,
+                    "time": format_time(row.get("create_time")),
+                    "create_time": to_int(row.get("create_time")),
+                    "local_id": to_int(row.get("message_local_id")),
+                    "speaker": speaker,
+                    "text": normalize_text(row.get("acontent"), keep_newlines=True),
+                    "source": "full-text index",
+                    "context": [],
+                }
+            )
+    return results
+
+
+def context_around(env: dict, session: dict, center_time: int, context: int) -> list[dict]:
+    """Decode a small window around one indexed hit, for neighbours only."""
+    if context <= 0 or not center_time:
+        return []
+    message_db_names = [name for name in session["message_db"].split(",") if name]
+    db = next((env["message_dbs_by_name"][name] for name in message_db_names
+               if name != FTS_DB_NAME and name in env["message_dbs_by_name"]), None)
+    if db is None:
+        return []
+    table = msg_table_name(session["username"])
+    span = 6 * 3600
+    try:
+        rows = run_sql(
+            db,
+            f"""
+            SELECT local_id, server_id, local_type, sort_seq, create_time, real_sender_id, source,
+                   message_content, compress_content,
+                   hex(message_content) AS message_content_hex,
+                   hex(compress_content) AS compress_content_hex,
+                   hex(source) AS source_hex,
+                   hex(packed_info_data) AS packed_info_hex
+            FROM {quote_identifier(table)}
+            WHERE create_time BETWEEN ? AND ?
+            ORDER BY create_time ASC, sort_seq ASC
+            LIMIT 400
+            """,
+            (int(center_time) - span, int(center_time) + span),
+        )
+    except RuntimeError:
+        return []
+    if not rows:
+        return []
+    media = MediaIndex(env["account_dir"], session["username"])
+    owner = self_username(env["account_dir"])
+    decoded = [(row, decode_message(row, session["username"], env["contacts"], media)) for row in rows]
+    best = min(range(len(decoded)), key=lambda index: abs(int(decoded[index][0].get("create_time") or 0) - int(center_time)))
+    window = decoded[max(0, best - context): best] + decoded[best + 1: best + 1 + context]
+    return [
+        {
+            "time": message.get("time"),
+            "speaker": speaker_label(message, session["username"], owner),
+            "text": message.get("text") or "",
+        }
+        for _, message in window
+    ]
+
+
+def session_by_username(sessions: list[dict], username: str) -> dict:
+    for session in sessions:
+        if session["username"] == username:
+            return session
+    return {"display": username, "username": username, "message_db": ""}
+
+
+def command_search(args: argparse.Namespace) -> None:
+    """Find a conversation by what was said, not by when it happened."""
+    keyword = normalize_text(args.keyword)
+    if not keyword:
+        raise SystemExit("Keyword is empty")
+    env = load_environment(args)
+    session_rows = build_session_rows(
+        env["sessions"],
+        env["contacts"],
+        env["table_map"],
+        include_empty=False,
+    )
+    sessions = [find_session(args.user, session_rows)] if args.user else session_rows
+    since = int(time.time()) - int(args.days) * 86400 if args.days else 0
+    if args.scan:
+        scan = int(args.scan)
+    elif args.deep:
+        scan = 2000
+    elif args.user:
+        scan = 150
+    else:
+        scan = 0
+    index_hits = search_index(
+        env,
+        keyword,
+        since,
+        max(int(args.limit) * 3, 50),
+        {session["username"] for session in sessions} if args.user else None,
+    )
+    hits: list[dict] = []
+    scanned_sessions = 0
+    scanned_messages = 0
+    for session in sessions:
+        if not session["message_db"]:
+            continue
+        scanned_sessions += 1
+        found, count = ([], 0)
+        if scan:
+            found, count = search_session_hits(
+                env, session, keyword, since, scan, max(0, int(args.context))
+            )
+        scanned_messages += count
+        seen = {(hit["create_time"], hit["local_id"]) for hit in found}
+        for hit in index_hits.get(session["username"], []):
+            if (hit["create_time"], hit["local_id"]) not in seen:
+                found.append(hit)
+        found.sort(key=lambda hit: hit["create_time"], reverse=True)
+        hits.extend(found[: int(args.limit)])
+    hits.sort(key=lambda hit: hit["create_time"], reverse=True)
+    hits = hits[: int(args.limit)]
+    display_by_username = {row["username"]: row["display"] for row in session_rows}
+    for hit in hits:
+        hit["session"] = display_by_username.get(hit["username"], hit["username"] or "")
+        if not hit["context"] and hit["source"] == "full-text index":
+            hit["context"] = context_around(env, session_by_username(sessions, hit["username"]),
+                                            hit["create_time"], max(0, int(args.context)))
+
+    payload = {
+        "keyword": keyword,
+        "since": format_time(since) if since else None,
+        "searched_sessions": scanned_sessions,
+        "scanned_messages": scanned_messages,
+        "hits": hits,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    scope = f"；时间范围自 {format_time(since)}" if since else "；时间范围为全文索引覆盖的全部历史"
+    print(f"关键词「{keyword}」命中 {len(hits)} 条；扫描 {scanned_sessions} 个会话 / {scanned_messages} 条消息{scope}")
+    if not hits:
+        print("没有命中。可以换更短的词、用 --deep 解码全部消息，或用 --days 放宽时间范围。")
+        return
+    for number, hit in enumerate(hits, 1):
+        label = ""
+        if hit["source"] == "full-text index":
+            label = "（全文索引）" if hit["context"] else "（仅全文索引，无上下文）"
+        print(f"\n{number}. {hit['session']} · {hit['time']} · {hit['speaker']}{label}")
+        print("   " + trim_paths(hit["text"]).replace("\n", "\n   "))
+        for neighbour in hit["context"]:
+            print(f"   - {neighbour['time']} {neighbour['speaker']}: "
+                  + trim_paths(neighbour["text"]).replace("\n", " ")[:120])
 
 
 def format_messages_text(session: dict, messages: list[dict]) -> str:
@@ -2195,6 +2530,17 @@ def build_parser() -> argparse.ArgumentParser:
     read.add_argument("--output", type=Path, help="Write output to a file")
     read.set_defaults(func=command_messages)
 
+    search = subparsers.add_parser("search", help="Search message text by keyword, across older history")
+    search.add_argument("--keyword", required=True, help="Text to look for (case-insensitive)")
+    search.add_argument("--user", help="Limit to one session: username or display-name fragment")
+    search.add_argument("--days", type=int, default=0, help="Only the last N days (default: all history)")
+    search.add_argument("--limit", type=positive_limit, default=50, help="Maximum hits to return")
+    search.add_argument("--deep", action="store_true",
+                        help="Decode every message of each session instead of the indexed history plus a recent tail")
+    search.add_argument("--scan", type=positive_limit, default=0,
+                        help="Messages per session to decode on top of the index (default: 150 with --user, else 0)")
+    search.add_argument("--context", type=int, default=2, help="Messages before and after each hit")
+    search.set_defaults(func=command_search)
     export = subparsers.add_parser("export", help="Export one session to a text or JSON file")
     export.add_argument("--user", required=True, help="Username or unique display-name fragment")
     export.add_argument("--limit", type=positive_limit, default=10000)

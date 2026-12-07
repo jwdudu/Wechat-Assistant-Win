@@ -1,6 +1,6 @@
 # 微信聊天助手 · Windows 版
 
-在 Windows 上**只读**读取本机微信 4.x 的聊天数据库，按会话查询、导出 TXT/JSON，并处理图片、语音和公众号文章。
+在 Windows 上**只读**读取本机微信 4.x 的聊天数据库，按会话查询、按关键词检索历史、导出 TXT/JSON，并处理图片、语音和公众号文章。
 
 数据不出本机：不注入微信进程、不改内存、不联网上传聊天内容。
 
@@ -8,10 +8,11 @@
 
 | 能力 | 命令 | 说明 |
 |---|---|---|
-| 环境体检 | `doctor` | 依赖、账号目录、密钥覆盖情况、配置状态 |
+| 环境体检 | `doctor` | 依赖、账号目录、密钥覆盖情况、配置来源 |
 | 免正文验证 | `verify` | 只验证库能否打开、表结构能否读取 |
 | 会话列表 | `sessions` | 最近会话，含群聊与私聊 |
-| 按名读消息 | `read` / `messages` | 指定会话最近 N 条，可正序、可指定输出文件 |
+| 按名读消息 | `read` / `messages` | 指定会话最近 N 条，可正序、可带上下文 |
+| 关键词检索 | `search` | 查全文索引，覆盖客户端本地保留的全部历史 |
 | 导出 | `export` | TXT 或 JSON，可带附件路径 |
 | 图片解密 | `image-key` / `decrypt-image` | 从本机配置推导图片密钥，把 `.dat` 解成可看的 JPG |
 | 语音转写 | `read --transcribe-voice` | 读出 SILK、解码、交给本机 SenseVoice |
@@ -80,13 +81,15 @@ py -3.13 -m venv .venv
 .\wechat.cmd --json sessions --limit 10               # 最近 10 个会话
 .\wechat.cmd --json read --user "群名或联系人" --limit 50
 .\wechat.cmd --json read --user "某某" --limit 300 --oldest-first
+.\wechat.cmd search --keyword "关键词" --days 180      # 翻更早的历史
+.\wechat.cmd search --keyword "关键词" --deep           # 索引缺失时补解码正文
 .\wechat.cmd export --user "精确会话名" --limit 100 --output ".\会话.txt"
 .\wechat.cmd export --user "群名" --decrypt-images --output ".\群聊.json" --json
 ```
 
 要点：
 
-- `--user` 支持联系人或群名，也支持名字片段；名字需与实际显示一致（匹配忽略大小写）。
+- `--user` 的名字匹配会先做 NFKC 折叠并忽略空格、表情、大小写，手打走形也能命中；归一化后仍有多个候选时才需要人工选定。
 - `--json` 加在子命令前，输出结构化结果，便于后续处理。
 - 每次导出请给新的目标文件或图片目录，避免覆盖上一次的结果。
 
@@ -111,7 +114,7 @@ py -3.13 -m venv .venv
 只读兜底会自动降级到快照或临时副本；三种都失败才报错，错误信息里会带原始原因。
 
 **`read` 找不到会话名**
-先 `sessions` 确认真实名字；名字要跟列表里显示的完全对应（大小写不敏感）。
+先 `sessions` 确认真实名字；名字里的表情、空格、大小写不影响匹配。同名的多个会话会列出候选而不是乱猜。
 
 **`wxgf` 转 JPG 或视频处理失败**
 PATH 里的 `ffmpeg` 需要带 `libx265`。可以用 `ffmpeg -hide_banner -encoders | findstr libx265` 自查。

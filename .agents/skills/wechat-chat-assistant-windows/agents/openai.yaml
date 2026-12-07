@@ -1,6 +1,6 @@
 interface:
   display_name: "Windows 微信聊天助手"
-  short_description: "只读查询本机微信聊天记录，支持会话列表、按人读取、图片解密、语音转写与导出"
+  short_description: "只读查询本机微信聊天记录，支持会话列表、按人读取、关键词检索历史、图片解密、语音转写与导出"
   default_prompt: "使用 $wechat-chat-assistant-windows 读取我和某个联系人的本机微信聊天记录，给出要点和明确待办。"
 policy:
   allow_implicit_invocation: false
