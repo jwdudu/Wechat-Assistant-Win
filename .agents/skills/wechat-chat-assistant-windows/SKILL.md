@@ -19,7 +19,7 @@ cd "<PROJECT_DIR>"
 .\wechat.cmd verify
 ```
 
-依赖：Python 3.10+，项目 `.venv` 已装 `sqlcipher3`、`pywin32`（DPAPI）、`cryptography`、`zstandard`、`pilk`。首次提取密钥需微信处于登录状态，普通用户权限即可，不需要管理员、不需要退出微信。语音转写另需本机 SenseVoice 服务（默认 `http://127.0.0.1:8003/speech-to-text`）。
+依赖：Python 3.10+，项目 `.venv` 已装 `sqlcipher3`、`pywin32`（DPAPI）、`cryptography`、`zstandard`、`pilk`。语音转写默认在进程内跑 `sherpa-onnx`（另需 `sherpa-onnx`、`numpy` 和 SenseVoice 模型目录），只有显式指定 `--asr-mode http` 时才需要本机 SenseVoice 服务（默认 `http://127.0.0.1:8003/speech-to-text`）。首次提取密钥需微信处于登录状态，普通用户权限即可，不需要管理员、不需要退出微信。
 
 ## 配置和首次使用
 
@@ -105,12 +105,37 @@ cd "<PROJECT_DIR>"
 3. 必须带上下文。只返回命中那一句，用户看到的是断章取义。话题类请求一律 `--context 15` 以上，让命中前后各 15 条一起回来，再用 `time` 把同一时段的连续对话串起来。
 4. 说「没有」之前至少换两次说法。第一次用用户原话，第二次换成话题的近义词或更短的核心词（「情感博主」→「情感」「博主」「小红书」），第三次才考虑 `--deep`。三次都没有，才能回答没有，并说明检索范围和用过的词。
 
-需要图片时给 `read`/`messages`/`export` 加 `--decrypt-images [目录]`，附件会多出 `decrypted_path`。单个文件用 `decrypt-image <路径...> --out-dir 目录`。语音加 `--transcribe-voice --save-voice [目录]`，公众号正文加 `--fetch-articles [目录]`。
+需要图片时不用额外加参数：`read`/`messages`/`export` 默认就把结果里的图片解密成 jpg/png（`--image-limit` 默认 20 张，`--no-images` 关掉），附件多出 `decrypted_path`，顶层多一个 `images` 数组。单个文件用 `decrypt-image <路径...> --out-dir 目录`。语音加 `--transcribe-voice`（自动带 `--save-voice`），公众号正文加 `--fetch-articles [目录]`。
 
-**语音消息的两条硬规则**：
+**展示的五条硬规则（用户 2026-12-09 定版）**：
 
-1. 结果里只要出现语音，默认同时加 `--transcribe-voice --save-voice`。前者把话转成文字（`[语音] 24秒: 文本`），后者把音频解成可播放的 WAV（行内 `（语音文件：<路径>）`，JSON 里是 `detail.voice_path`）。只转写不落盘，用户就听不到原声；只落盘不转写，用户就得自己听完才知道内容。
-2. 回答里要把 WAV 路径原样写出来，让它成为可点击的链接；转写是机器识别，专名会错（`布丁`→`不丁`），引用原话时标注「机器转写」，并说明识别模型与样本范围。
+1. **工具输出已经是成品，不要再加工。** `read` 的文本输出形如
+
+   ```text
+   12 月 7 日
+   1. 21:44:40  WWonderer💫  [语音 3 秒] 本来想当早餐吃的。
+   2. 21:45:27  你  出现在你发公众号的那个图文里
+      └ 引用 WWonderer💫：[图片]
+   ```
+
+   日期行、`序号. 时分秒  名称  内容`、引用缩进都是排好的。禁止重新排序、禁止改人名、禁止加 `#local_id`/`type=`/绝对路径这类机器字段，也禁止用正则洗文字。
+2. **切成日期块**：以 `X 月 X 日` 单独成行的地方为界，每个日期一个小标题（`**12 月 7 日**`），该日期下面的行整体放进一个 ```text 代码块（用户要的是容器和复制按钮）。多个日期就是多个块，按时间从早到晚排。
+3. **块后加两节，只在有内容时加**：「语音原声」和「图片」，都用 JSON 顶层数组渲染，按日期分组、一行一条，`#N` 就是正文里的序号。「语音原声」标题下面补一行说明 `（编号＝正文当天第几条消息）`，否则用户看到从 `#5` 起会以为漏了 4 条语音。
+
+   ```
+   [#7 · 21:47:09 · 19 秒](D:/…/20261207_214709_16976.wav)
+   #16 · 10:22:12  ![](C:/Users/…/20261209_102212_17059.jpg)
+   ```
+
+   语音用链接（点开就能听）；图片用 `![](绝对路径)`，Codex 会直接渲染成缩略图，实测可行。链接必须来自 `voices[].path` / `images[].path`，保持绝对路径，不要压成一个目录链接。
+4. **语音**：结果里只要出现语音就加 `--transcribe-voice`（它会自动落盘 WAV，不要用 `--no-save-voice` 关掉）。语音行是 `[语音 37 秒] 转写文本`，正文里不再带编号；编号只在末尾那节出现，靠行号对齐。只转写不落盘用户就听不到原声，只落盘不转写用户就得自己听完才知道内容。
+5. **转写是机器识别**：专名会错（`布丁`→`不丁`），引用原话时标注「机器转写」并说明识别模型与样本范围。
+
+6. 在 Codex 等带沙箱的 Agent 里，**不要访问 `127.0.0.1:8003`**：Windows 沙箱默认拦截回环连接，命中就是超时，而且这条路每次都要用户点一次提权批准。走默认的 `--asr-mode auto`（模型在就用进程内识别）或显式 `--asr-mode local`；只有用户明确要求走外部服务时才用 `--asr-mode http`。`--asr-model <目录>` 可换模型，默认为项目同级的 `sensevoice-local\models\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`。要验证「沙箱里真的能识别、而不是命中旧缓存」，把环境变量 `WECHAT_VOICE_CACHE` 指到一个空文件路径再跑，会强制重新解码。
+
+7. **不要自己写脚本重排版**。需要额外元数据（条数、首末时间、图片清单）就用 `--json` 解析，正文一律用 `read` 的文本输出或 `format_messages_text()`，不要自己拼 `序号/时间/名称`。历史教训：临场排版是「每次长得不一样」的根源。图片和语音落在默认导出目录（`~\Documents\wechat_chat_exports\<会话>_images|_voice`）；命令行如果给了 `.codex\visualizations` 这类缓存目录，程序会自动改写到默认目录并在 stderr 说明，看到那行提示就照它说的路径引用。
+
+8. **长转写不硬折行**。Codex 的代码块自带「启用／禁用自动换行」（块右上角），默认就是开的，长语音会自己折行。别再让程序按宽度插换行——硬折会把复制出去的文本切碎，用户要的就是整段能直接粘走。
 
 ## 解释结果的边界
 
@@ -120,7 +145,7 @@ cd "<PROJECT_DIR>"
 - 发言人优先取群消息正文的 `wxid:\n` 前缀，没有前缀时（私聊、群里自己发的）用 `real_sender_id` 查同库 `Name2Id` 表得到 username。系统消息和拍一拍不归属发言人。`sender` 为空时标记发言人未识别，禁止归为用户本人；群成员归属需要额外核对。现有解码有清洗启发式，英文混排、压缩内容可能不完整。FTS 补全文本仅按消息编号与时间匹配，存在跨会话匹配风险。精确引文与身份判断需核对来源，不凭文本语气补写。
 - 消息正文多为 zstd 压缩 XML，脚本解压后按类型解析，每条带 `kind` 字段，结构化信息在 `detail`：链接（标题/描述/URL/公众号名）、合并转发（`items` 逐条还原，可嵌套）、文件、视频号、引用回复（`quote` 含被引用人和内容）、小程序、转账、红包、位置、名片、系统消息。查询返回 `detail.decode_error` 时保留「正文无法解码」提示，引用替代信息时注明全文索引或备用字段来源；只有索引文本的记录按不完整消息处理。
 - 图片、视频、文件、转发记录里的媒体返回本地路径（`detail.attachments[].path/variant/format`），按 `xwechat_files\<账号>\msg` 下的 attach/video/file 目录推算。`format=wechat-v2-encrypted` 的 `.dat` 为微信加密图片。解密图片是聊天内容，只写到用户指定或默认导出目录。文件和转发媒体只有在微信里下载过才有本地路径。视频号视频本体不在本地，也不抓取。
-- 语音：加 `--transcribe-voice` 从所有有密钥的 `media_N.db` 的 `VoiceInfo` 读取 SILK 音频（按会话 `Name2Id` + `svr_id` 匹配），用 `pilk` 解码，再送本机 SenseVoice（默认 `http://127.0.0.1:8003/speech-to-text`，可用 `--asr-url` 改）转写。结果缓存到 `voice_transcripts.dpapi`（DPAPI 保护）；ASR 服务不可达时跳过并提示，不中断导出。加 `--save-voice [DIR]` 时同时把同一批 SILK 解成 16k 单声道 WAV 落盘（默认 `<输出>_voice`，不给输出文件时落在 `~\Documents\wechat_chat_exports\<会话>_voice\`），文件名形如 `20261126_130633_17003.wav`，正文行尾带 `（语音文件：路径）`、JSON 带 `detail.voice_path`；这一步不需要 ASR 服务，纯本地解码，已存在的文件直接复用。转写是机器识别，引用原话前需标注。`--asr-url` 只能指向本机或用户明确同意的服务，否则等于把语音外传。
+- 语音：加 `--transcribe-voice` 从所有有密钥的 `media_N.db` 的 `VoiceInfo` 读取 SILK 音频（按会话 `Name2Id` + `svr_id` 匹配），用 `pilk` 解码，再识别成文字。识别默认在**本进程内**完成（`--asr-mode auto`：模型目录存在就用内置 `sherpa-onnx`，否则退回 HTTP 服务），因此不占端口、不需要常驻服务，进程退出即释放内存；代价是每次带语音的调用多约 2–3 秒模型加载时间，单识别器串行解码。`--asr-mode http` 才走本机服务（`--asr-url` 可改），`--asr-url` 只能指向本机或用户明确同意的服务，否则等于把语音外传。结果缓存到 `voice_transcripts.dpapi`（DPAPI 保护）；识别不可用时跳过并提示，不中断导出。`--save-voice [DIR]` 把同一批 SILK 解成 16k 单声道 WAV 落盘（默认 `<输出>_voice`，不给输出文件时落在 `~\Documents\wechat_chat_exports\<会话>_voice\`），文件名形如 `20261126_130633_17003.wav`，JSON 每条带 `detail.voice_path`，顶层汇总为 `voices[{index,day,time,sender,duration_ms,path,transcript}]`，`index` 是当天第几条（与正文行号一致）；这一步纯本地解码、不需要识别模型，已存在的文件直接复用，且在用 `--transcribe-voice` 时默认开启（`--no-save-voice` 关闭）。转写是机器识别，引用原话前需标注。
 - 公众号正文：加 `--fetch-articles [DIR]` 时，对 `mp.weixin.qq.com` 链接直接请求公开文章页，存为 Markdown（默认 `~\Documents\wechat_chat_exports\articles\<url-hash>.md`，已存在则复用）。这一步会把文章 URL 发给微信服务器，不发送聊天内容，只按用户需要开启。已删除、违规、账号屏蔽的文章会注明原因。
 - 禁止把密钥、账号配置、数据库或原始聊天装入可分发的 Skill。联网上传或转发聊天须有用户针对目标与内容的指令。
 - `doctor` 通过说明环境状态；`verify` 通过说明所列库解密可用；指定会话实际读出才说明该会话读取成功。安装验收区分这三层。

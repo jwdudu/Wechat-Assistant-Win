@@ -3,3 +3,5 @@ pywin32==312
 zstandard==0.25.0
 cryptography==49.0.0
 pilk==0.2.4
+sherpa-onnx==2.0.3
+numpy

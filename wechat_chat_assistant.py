@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -1153,26 +1154,43 @@ def walk_record_items(items: list[dict]):
         yield from walk_record_items(item.get("items", []))
 
 
-def export_message_images(messages: list[dict], decryptor: ImageDecryptor, out_dir: Path) -> tuple[int, int]:
+def image_attachments(message: dict) -> list[dict]:
+    """Every picture inside one message: the image itself, or images inside a forwarded record."""
+    detail = message.get("detail", {})
+    targets = []
+    if message["kind"] == "image" and detail.get("attachments"):
+        targets.append(detail["attachments"][0])
+    targets += [
+        item["attachments"][0]
+        for item in walk_record_items(detail.get("items", []))
+        if item["datatype"] == 2 and item.get("attachments")
+    ]
+    return targets
+
+
+def export_message_images(
+    messages: list[dict], decryptor: ImageDecryptor, out_dir: Path, limit: int = 0
+) -> tuple[int, int]:
+    """Decrypt pictures to viewable files. The text keeps a bare [图片]; paths go to JSON."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = out_dir.resolve()  # 相对目录也要落成绝对路径，聊天里的预览才显示得出来
     done = failed = 0
+    budget = int(limit) if limit and limit > 0 else None
     for message in messages:
-        detail = message.get("detail", {})
-        targets = []
-        if message["kind"] == "image" and detail.get("attachments"):
-            targets.append(detail["attachments"][0])
-        targets += [
-            item["attachments"][0]
-            for item in walk_record_items(detail.get("items", []))
-            if item["datatype"] == 2 and item.get("attachments")
-        ]
-        digits = re.sub(r"\D", "", message["time"])
+        targets = image_attachments(message)
+        if not targets:
+            continue
+        if budget is not None:
+            if budget <= 0:
+                continue
+            targets = targets[:budget]
+            budget -= len(targets)
+        digits = re.sub(r"\D", "", message.get("time") or "") or "00000000000000"
         stem = f"{digits[:8]}_{digits[8:]}_{message['local_id']}"
         for index, attachment in enumerate(targets):
             suffix = f"_{index}" if message["kind"] == "forward" else ""
             export_image(attachment, decryptor, out_dir, stem + suffix)
             if "decrypted_path" in attachment:
-                message["text"] = message["text"].replace(attachment["path"], attachment["decrypted_path"])
                 done += 1
             else:
                 failed += 1
@@ -1180,6 +1198,13 @@ def export_message_images(messages: list[dict], decryptor: ImageDecryptor, out_d
 
 
 DEFAULT_ASR_URL = "http://127.0.0.1:8003/speech-to-text"
+# In-process ASR: sherpa-onnx SenseVoiceSmall sitting next to the project, no port, no daemon.
+DEFAULT_ASR_MODEL = (
+    Path(__file__).resolve().parent.parent
+    / "sensevoice-local"
+    / "models"
+    / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+)
 # SenseVoice appends emotion/event tags as emoji (😊 😔 🎼 👏 ...).
 ASR_TAG_RE = re.compile(r"[☀-➿\U0001f300-\U0001faff️]+")
 
@@ -1257,8 +1282,9 @@ def export_message_voices(
     if not voices:
         return 0, 0
     out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = out_dir.resolve()  # 相对目录也要落成绝对路径，聊天里的链接才点得开
     blobs = load_voice_blobs(media_dbs, session_username, [str(m["server_id"]) for m in voices])
-    done = failed = 0
+    done = failed = saved = 0
     for message in voices:
         detail = message.setdefault("detail", {})
         digits = re.sub(r"\D", "", message.get("time") or "") or "00000000000000"
@@ -1276,20 +1302,158 @@ def export_message_voices(
                 failed += 1
                 continue
         detail["voice_path"] = str(target)
-        message["text"] = f"{message['text']}（语音文件：{target}）"
+        saved += 1
         done += 1
     return done, failed
 
 
-class VoiceTranscriber:
-    """Transcribe voice messages from media_N.db via a local SenseVoice API, with a JSON cache."""
+def message_numbers(messages: list[dict]) -> dict[int, int]:
+    """序号 = 当天第几条，按时间从早到晚，和展示方向无关。
 
-    def __init__(self, media_dbs: list[Database], session_username: str, cache_path: Path, asr_url: str) -> None:
+    正文里写成 `7. 21:47:09`，末尾「语音原声」「图片」用 `#7` 指回来；同一天只有一套编号，
+    不会像跨天连续的全局编号那样跳号。
+    """
+    numbers: dict[int, int] = {}
+    by_day: dict[str, list[dict]] = {}
+    for message in messages:
+        by_day.setdefault((message.get("time") or "")[:10], []).append(message)
+    for items in by_day.values():
+        ordered = sorted(items, key=lambda item: (item.get("time") or "", to_int(item.get("local_id"))))
+        for index, message in enumerate(ordered, start=1):
+            numbers[id(message)] = index
+    return numbers
+
+
+def voice_rows(messages: list[dict]) -> list[dict]:
+    """Flat list for the '语音原声' section: every saved clip with its day number and transcript."""
+    numbers = message_numbers(messages)
+    return [
+        {
+            "index": numbers.get(id(message), 0),
+            "day": (message.get("time") or "")[:10],
+            "time": message.get("time") or "",
+            "sender": message.get("sender") or "",
+            "duration_ms": message["detail"].get("duration_ms"),
+            "path": message["detail"]["voice_path"],
+            "transcript": message["detail"].get("transcript") or "",
+        }
+        for message in messages
+        if message.get("kind") == "voice"
+        and message.get("detail", {}).get("voice_path")
+    ]
+
+
+def image_rows(messages: list[dict]) -> list[dict]:
+    """Flat list for the '图片' section: every decrypted picture with its day number."""
+    numbers = message_numbers(messages)
+    rows = []
+    for message in messages:
+        for attachment in image_attachments(message):
+            path = attachment.get("decrypted_path")
+            if not path:
+                continue
+            rows.append(
+                {
+                    "index": numbers.get(id(message), 0),
+                    "day": (message.get("time") or "")[:10],
+                    "time": message.get("time") or "",
+                    "sender": message.get("sender") or "",
+                    "path": path,
+                    "bytes": Path(path).stat().st_size if Path(path).exists() else 0,
+                }
+            )
+    return rows
+
+
+class LocalSenseVoice:
+    """In-process SenseVoice: no port, no daemon, memory released when this run exits."""
+
+    def __init__(self, model_dir: Path) -> None:
+        self.model_dir = Path(model_dir)
+        self._recognizer = None
+        self._lock = threading.Lock()
+
+    def model_file(self) -> Path:
+        for name in ("model.int8.onnx", "model.onnx"):
+            candidate = self.model_dir / name
+            if candidate.exists():
+                return candidate
+        raise RuntimeError(f"local ASR model not found in {self.model_dir}")
+
+    def ready(self) -> bool:
+        try:
+            self.model_file()
+        except RuntimeError:
+            return False
+        return (self.model_dir / "tokens.txt").exists()
+
+    def _engine(self):
+        if self._recognizer is None:
+            try:
+                import sherpa_onnx
+            except ImportError as exc:
+                raise RuntimeError(
+                    "in-process ASR needs sherpa-onnx: .venv\\Scripts\\python -m pip install sherpa-onnx numpy"
+                ) from exc
+            self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(self.model_file()),
+                tokens=str(self.model_dir / "tokens.txt"),
+                num_threads=2,
+                use_itn=True,
+                language="auto",
+                debug=False,
+            )
+        return self._recognizer
+
+    def transcribe(self, wav: bytes) -> str:
+        try:
+            import numpy as np
+        except ImportError as exc:
+            raise RuntimeError(
+                "in-process ASR needs numpy: .venv\\Scripts\\python -m pip install sherpa-onnx numpy"
+            ) from exc
+        with wave.open(io.BytesIO(wav)) as handle:
+            rate = handle.getframerate()
+            frames = handle.readframes(handle.getnframes())
+        samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        if rate != 16000:
+            moved = np.linspace(0, len(samples) - 1, num=int(len(samples) * 16000 / rate))
+            samples = np.interp(moved, np.arange(len(samples)), samples).astype(np.float32)
+        with self._lock:  # sherpa 识别器不是线程安全的，转写线程排队
+            engine = self._engine()
+            stream = engine.create_stream()
+            stream.accept_waveform(16000, samples)
+            engine.decode_stream(stream)
+            return str(stream.result.text or "")
+
+
+class VoiceTranscriber:
+    """Transcribe voice messages from media_N.db, either in-process or via a local SenseVoice API."""
+
+    def __init__(
+        self,
+        media_dbs: list[Database],
+        session_username: str,
+        cache_path: Path,
+        asr_url: str,
+        asr_mode: str = "http",
+        asr_model: Path | None = None,
+    ) -> None:
         self.media_dbs = media_dbs
         self.session_username = session_username
         self.cache_path = cache_path
         self.asr_url = asr_url
+        self.asr_mode = asr_mode or "http"
+        self.local = LocalSenseVoice(asr_model or DEFAULT_ASR_MODEL)
+        self.backend = self._pick_backend()
         self.cache = read_private_json(cache_path) if cache_path.exists() else {}
+
+    def _pick_backend(self) -> str:
+        if self.asr_mode == "http":
+            return "http"
+        if self.asr_mode == "local":
+            return "local"
+        return "local" if self.local.ready() else "http"
 
     def _key(self, server_id: object) -> str:
         return f"{self.session_username}:{server_id}"
@@ -1311,8 +1475,12 @@ class VoiceTranscriber:
 
     def _transcribe(self, data: bytes) -> dict:
         try:
+            wav = silk_to_wav(data)
+            if self.backend == "local":
+                text = ASR_TAG_RE.sub("", self.local.transcribe(wav)).strip()
+                return {"text": text}
             result = post_multipart(
-                self.asr_url, {"language": "auto", "use_itn": "true"}, "voice.wav", silk_to_wav(data)
+                self.asr_url, {"language": "auto", "use_itn": "true"}, "voice.wav", wav
             )
             text = ASR_TAG_RE.sub("", str(result.get("text") or "")).strip()
             return {"text": text} if result.get("status", "success") in ("success", "ok", True) else {
@@ -1321,13 +1489,20 @@ class VoiceTranscriber:
             return {"error": str(exc)}
 
     def check(self) -> None:
+        if self.backend == "local":
+            if not self.local.ready():
+                raise RuntimeError(f"local ASR model not found in {self.local.model_dir}")
+            return
         parts = urllib.parse.urlsplit(self.asr_url)
         health = f"{parts.scheme}://{parts.netloc}/health"
         try:
             with urllib.request.urlopen(health, timeout=5):
                 pass
         except (OSError, urllib.error.URLError) as exc:
-            raise RuntimeError(f"ASR service not reachable at {health}: {exc}") from exc
+            raise RuntimeError(
+                f"ASR service not reachable at {health}: {exc}"
+                " (in Codex sandbox use --asr-mode local; ports are blocked there)"
+            ) from exc
 
     def apply(self, messages: list[dict], workers: int = 4) -> tuple[int, int]:
         voices = [m for m in messages if m["kind"] == "voice" and to_int(m.get("server_id"))]
@@ -1354,7 +1529,6 @@ class VoiceTranscriber:
             detail = message.setdefault("detail", {})
             if result.get("text"):
                 detail["transcript"] = result["text"]
-                message["text"] = f"{message['text']}: {result['text']}"
                 done += 1
             else:
                 detail["transcript_error"] = result.get("error") or "empty transcript"
@@ -2014,6 +2188,17 @@ def collect_message_rows(env: dict, session: dict, limit: int, since: int = 0, u
     return rows[: int(limit)]
 
 
+def keep_out_of_cache(path: Path, fallback: Path, label: str) -> Path:
+    """媒体一旦落进 Agent 的缓存目录（`.codex\\visualizations`、temp 之类），会话结束就可能被清掉，
+    输出里的链接随即变成死链。命中这类目录就改写到默认导出目录，并说一声。"""
+    for part in path.expanduser().parts:
+        low = part.lower()
+        if low.startswith(".codex") or low in {"visualizations", "cache", "temp", "tmp"}:
+            print(f"{label}: {path} 在缓存目录里，改写到 {fallback}", file=sys.stderr)
+            return fallback
+    return path.expanduser()
+
+
 def command_messages(args: argparse.Namespace) -> None:
     env = load_environment(args)
     session_rows = build_session_rows(
@@ -2041,25 +2226,34 @@ def command_messages(args: argparse.Namespace) -> None:
         decode_message(row, session["username"], env["contacts"], media)
         for row in rows
     ]
-    if args.decrypt_images is not None:
+    owner = self_username(env["account_dir"])
+    safe_name = re.sub(r"[^\w.@-]+", "_", session["username"], flags=re.UNICODE).strip("_")
+    if args.decrypt_images is not None and not getattr(args, "no_images", False):
+        default_image_dir = DEFAULT_EXPORT_DIR / f"{safe_name}_images"
         if args.decrypt_images:
             image_dir = Path(args.decrypt_images).expanduser()
         elif args.output:
             image_dir = args.output.expanduser().with_name(args.output.stem + "_images")
         else:
-            safe_name = re.sub(r"[^\w.@-]+", "_", session["username"], flags=re.UNICODE).strip("_")
-            image_dir = DEFAULT_EXPORT_DIR / f"{safe_name}_images"
+            image_dir = default_image_dir
+        image_dir = keep_out_of_cache(image_dir, default_image_dir, "Images")
         decryptor = ImageDecryptor(env["account_dir"], env["image_key"])
-        done, failed = export_message_images(messages, decryptor, image_dir)
+        done, failed = export_message_images(
+            messages, decryptor, image_dir, getattr(args, "image_limit", 0) or 0
+        )
         print(f"Images: {done} written to {image_dir}, {failed} failed", file=sys.stderr)
-    if args.save_voice is not None:
+    if args.save_voice is None and args.transcribe_voice:
+        # 只转写不落盘时，用户手里只有文字、听不到原声；默认一起存。
+        args.save_voice = ""
+    if args.save_voice is not None and args.save_voice is not False:
+        default_voice_dir = DEFAULT_EXPORT_DIR / f"{safe_name}_voice"
         if args.save_voice:
             voice_dir = Path(args.save_voice).expanduser()
         elif args.output:
             voice_dir = args.output.expanduser().with_name(args.output.stem + "_voice")
         else:
-            safe_name = re.sub(r"[^\w.@-]+", "_", session["username"], flags=re.UNICODE).strip("_")
-            voice_dir = DEFAULT_EXPORT_DIR / f"{safe_name}_voice"
+            voice_dir = default_voice_dir
+        voice_dir = keep_out_of_cache(voice_dir, default_voice_dir, "Voice files")
         if not env.get("media_dbs"):
             print("Voice files: skipped, no media_N.db key", file=sys.stderr)
         else:
@@ -2073,11 +2267,19 @@ def command_messages(args: argparse.Namespace) -> None:
             print("Voice: skipped, no media_N.db key", file=sys.stderr)
         else:
             transcriber = VoiceTranscriber(
-                env["media_dbs"], session["username"], DEFAULT_EXPORT_DIR / "voice_transcripts.dpapi", args.asr_url
+                env["media_dbs"],
+                session["username"],
+                Path(os.environ.get("WECHAT_VOICE_CACHE") or DEFAULT_EXPORT_DIR / "voice_transcripts.dpapi"),
+                args.asr_url,
+                args.asr_mode,
+                Path(args.asr_model).expanduser() if args.asr_model else None,
             )
             try:
                 done, failed = transcriber.apply(messages)
-                print(f"Voice: {done} transcribed, {failed} failed", file=sys.stderr)
+                print(
+                    f"Voice: {done} transcribed ({transcriber.backend}), {failed} failed",
+                    file=sys.stderr,
+                )
             except RuntimeError as exc:
                 print(f"Voice: skipped, {exc}", file=sys.stderr)
     if args.fetch_articles is not None:
@@ -2091,19 +2293,39 @@ def command_messages(args: argparse.Namespace) -> None:
         output.parent.mkdir(parents=True, exist_ok=True)
         if args.json:
             output.write_text(
-                json.dumps({"session": session, "messages": messages}, ensure_ascii=False, indent=2),
+                json.dumps(
+                    {
+                        "session": session,
+                        "messages": messages,
+                        "voices": voice_rows(messages),
+                        "images": image_rows(messages),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
                 encoding="utf-8",
             )
         else:
-            output.write_text(format_messages_text(session, messages), encoding="utf-8")
+            output.write_text(format_messages_text(session, messages, owner), encoding="utf-8")
         print(f"Wrote {len(messages)} messages to {output}")
         return
 
     if args.json:
-        print(json.dumps({"session": session, "messages": messages}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {
+                    "session": session,
+                    "messages": messages,
+                    "voices": voice_rows(messages),
+                    "images": image_rows(messages),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return
 
-    print(format_messages_text(session, messages), end="")
+    print(format_messages_text(session, messages, owner), end="")
 
 
 def self_username(account_dir: Path) -> str:
@@ -2404,20 +2626,112 @@ def command_search(args: argparse.Namespace) -> None:
                   + trim_paths(neighbour["text"]).replace("\n", " ")[:120])
 
 
-def format_messages_text(session: dict, messages: list[dict]) -> str:
-    window = session.get("source") == "wechat_window"
-    if window:
-        lines = [f"{session['display']}  微信窗口 · 时间取自分隔线 · 序号仅表示导出顺序"]
-    else:
-        lines = [f"{session['display']}  {session['username']}  {session['message_db']}"]
-    for index, msg in enumerate(messages, 1):
-        sender = f" {msg['sender']}:" if msg["sender"] else ""
-        text = msg["text"].replace("\n", "\n    ")
-        if window:
-            prefix = f"{index}. [{msg.get('time_label') or '时间未知'}]"
+QUOTE_LINE_RE = re.compile(r"^>\s*(.+)$")
+
+
+def day_label(stamp: str) -> str:
+    """`2026-12-07 21:44:40` -> `12 月 7 日`."""
+    try:
+        _, month, day = stamp[:10].split("-")
+        return f"{int(month)} 月 {int(day)} 日"
+    except (ValueError, IndexError):
+        return "时间未知"
+
+
+def split_quote(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Pull the `> 某人: 原话` tail out of a quoted reply."""
+    body: list[str] = []
+    raw: list[str] = []
+    for line in (text or "").splitlines():
+        match = QUOTE_LINE_RE.match(line.strip())
+        if match:
+            raw.append(match.group(1).strip())
         else:
-            prefix = f"[{msg['time']}]#{msg['local_id']} type={msg['local_type']}"
-        lines.append(f"{prefix}{sender} {text}")
+            body.append(line)
+    quotes: list[tuple[str, str]] = []
+    for piece in raw:
+        head, _, said = piece.partition(":")
+        if not said and "：" in piece:
+            head, _, said = piece.partition("：")
+        quotes.append((head.strip(), said.strip()) if said else ("", piece))
+    return "\n".join(body).strip(), quotes
+
+
+TRAILING_PUNCT_RE = re.compile(r"[，,、；;]+[。.]?$")
+
+
+def tidy_transcript(text: str) -> str:
+    """SenseVoice 收尾常多一个「，。」，只收标点，不改词。"""
+    cleaned = TRAILING_PUNCT_RE.sub("。", (text or "").strip())
+    return re.sub(r"[。.]{2,}$", "。", cleaned)
+
+
+def render_body(message: dict, body: str) -> str:
+    """What the reader sees in the code block: no ids, no type codes, no machine paths."""
+    if message.get("kind") == "voice":
+        detail = message.get("detail", {})
+        seconds = round(to_int(detail.get("duration_ms")) / 1000)
+        head = f"[语音 {seconds} 秒]" if seconds else "[语音]"
+        transcript = tidy_transcript(detail.get("transcript") or "")
+        return f"{head} {transcript}" if transcript else head
+    if message.get("kind") == "pat":
+        # 名称列已经是「你」，正文再带「我」就重复了
+        cleaned = re.sub(r"^我(?=拍了拍)", "", body or "").strip()
+        return cleaned or "[拍一拍]"
+    # 附件路径可能带空格（`D:\We Chat-Data\...`），所以从盘符一路吃到行尾
+    cleaned = re.sub(r"(?m)\s*[A-Za-z]:\\.*$", "", body or "").strip()
+    return cleaned or "[空消息]"
+
+
+def format_messages_text(session: dict, messages: list[dict], owner: str = "") -> str:
+    """Human layout: date headings, one line per message, day-local numbering.
+
+    `#N` in the 语音原声 / 图片 sections points back at line N of that same day, so a long
+    history stays easy to scan without leaking local_id, local_type or attachment paths.
+    """
+    numbers = message_numbers(messages)
+    username = session.get("username") or ""
+    # 引用串里带的是显示名：引用自己的话时也写成「你」，和行首保持一致
+    self_names = {
+        (message.get("sender") or "").strip()
+        for message in messages
+        if owner and (message.get("sender_username") or "") == owner
+    }
+    # 引用一条语音时正文只有 `[语音]`，用 svr_id 回查被引用的那条，补回时长
+    # 库里的 svr_id 是整数、引用 XML 里是字符串，统一按字符串比
+    voice_seconds = {
+        str(message.get("server_id")): round(to_int((message.get("detail") or {}).get("duration_ms")) / 1000)
+        for message in messages
+        if message.get("kind") == "voice" and message.get("server_id")
+    }
+    lines: list[str] = []
+    current_day = ""
+    for message in messages:
+        stamp = message.get("time") or ""
+        label = day_label(stamp) if stamp else (message.get("time_label") or "时间未知")
+        if label != current_day:
+            if lines:
+                lines.append("")
+            lines.append(label)
+            current_day = label
+        clock = stamp[11:19] if len(stamp) >= 19 else (message.get("time_label") or "时间未知")
+        name = speaker_label(message, username, owner)
+        # 拍一拍/系统提示本身没有发言人，正文里已经写了谁对谁，名称列留空比写「对方」干净
+        if not (message.get("sender") or "") and message.get("kind") in {"pat", "system", "call"}:
+            name = ""
+        body, quotes = split_quote(message.get("text") or "")
+        body = render_body(message, body).replace("\n", "\n   ")
+        head = f"{numbers.get(id(message), 0)}. {clock}"
+        lines.append(f"{head}  {name}  {body}" if name else f"{head}  {body}")
+        for who, said in quotes:
+            if who and who in self_names:
+                who = "你"
+            if said == "[语音]":
+                quoted_id = str(((message.get("detail") or {}).get("quote") or {}).get("server_id") or "")
+                seconds = voice_seconds.get(quoted_id)
+                if seconds:
+                    said = f"[语音 {seconds} 秒]"
+            lines.append(f"   └ 引用 {who}：{said}")
     return "\n".join(lines) + "\n"
 
 
@@ -2728,9 +3042,20 @@ def build_parser() -> argparse.ArgumentParser:
             "--decrypt-images",
             nargs="?",
             const="",
-            default=None,
+            default="",
             metavar="DIR",
             help="Write viewable copies of images (default: <output>_images next to the output)",
+        )
+        subparser.add_argument(
+            "--no-images",
+            action="store_true",
+            help="Skip image copies (text keeps a bare [图片])",
+        )
+        subparser.add_argument(
+            "--image-limit",
+            type=positive_limit,
+            default=20,
+            help="Decrypt at most N images per run (default: 20, 0 = no cap)",
         )
         subparser.add_argument(
             "--transcribe-voice",
@@ -2739,12 +3064,33 @@ def build_parser() -> argparse.ArgumentParser:
         )
         subparser.add_argument("--asr-url", default=DEFAULT_ASR_URL, help="SenseVoice /speech-to-text endpoint")
         subparser.add_argument(
+            "--asr-mode",
+            choices=("auto", "local", "http"),
+            default="auto",
+            help="auto: in-process sherpa-onnx when the model exists, else the HTTP endpoint; "
+            "local: force in-process (works inside sandboxes that block 127.0.0.1); http: force the endpoint",
+        )
+        subparser.add_argument(
+            "--asr-model",
+            default=None,
+            metavar="DIR",
+            help=f"In-process SenseVoice model directory (default: {DEFAULT_ASR_MODEL})",
+        )
+        subparser.add_argument(
             "--save-voice",
             nargs="?",
             const="",
             default=None,
             metavar="DIR",
-            help="Save voice messages as playable WAV files (default: <output>_voice next to the output)",
+            help="Save voice messages as playable WAV files (default: <output>_voice next to the output; "
+            "on by default whenever --transcribe-voice is used)",
+        )
+        subparser.add_argument(
+            "--no-save-voice",
+            dest="save_voice",
+            action="store_const",
+            const=False,
+            help="Do not write WAV files even when transcribing",
         )
         subparser.add_argument(
             "--fetch-articles",

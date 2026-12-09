@@ -114,7 +114,8 @@ def exports():
     saved = json.loads((folder / 'messages.json').read_text(encoding='utf8'))
     assert saved['session']['source'] == 'wechat_window'
     assert saved['messages'] == [dict(bubble, time=None, local_id=None, server_id=None)] * 2
-    assert '2. [时间未知] 我: 相同内容\n    第二行' in (folder / 'messages.txt').read_text(encoding='utf8')
+    assert ('时间未知\n1. 时间未知  我  相同内容\n   第二行\n2. 时间未知  我  相同内容\n   第二行\n'
+            in (folder / 'messages.txt').read_text(encoding='utf8'))
     try:
         app.export_window('另一会话', [], folder)
     except FileExistsError:

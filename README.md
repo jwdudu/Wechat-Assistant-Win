@@ -14,9 +14,9 @@
 | 按名读消息 | `read` / `messages` | 指定会话最近 N 条，可正序、可带上下文 |
 | 关键词检索 | `search` | 查全文索引，覆盖客户端本地保留的全部历史 |
 | 导出 | `export` | TXT 或 JSON，可带附件路径 |
-| 图片解密 | `image-key` / `decrypt-image` | 从本机配置推导图片密钥，把 `.dat` 解成可看的 JPG |
-| 语音转写 | `read --transcribe-voice` | 读出 SILK、解码、交给本机 SenseVoice，文字接在语音行后 |
-| 语音导出 | `read --save-voice` | 同一批语音解成可播放的 WAV，路径写进正文和 JSON |
+| 图片解密 | 默认开启 / `decrypt-image` | 从本机配置推导图片密钥，把 `.dat` 解成可看的 JPG，用 `![](路径)` 在聊天里直接出缩略图 |
+| 语音转写 | `read --transcribe-voice` | 读出 SILK、解码，在本进程内用 SenseVoice 识别，文字接在语音行后 |
+| 语音导出 | `read --save-voice` | 同一批语音解成可播放的 WAV，路径写进正文和 JSON（随转写默认开启） |
 | 公众号正文 | `read --fetch-articles` | 把聊天里的文章卡片存成 Markdown |
 
 ## 工作原理与安全边界
@@ -35,7 +35,7 @@
 - 微信桌面版 4.x，**需已登录并保持运行**（已验证 4.2.0.53）
 - Python 3.13（64 位）
 - 可选：`ffmpeg`（建议带 `libx265` 的完整构建，用于 wxgf/HEVC 图片转 JPG 和视频处理）
-- 可选：本机 SenseVoice 服务（默认 `http://127.0.0.1:8003`），用于语音转写
+- 可选：SenseVoice 模型目录（默认 `..\sensevoice-local\models\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`），用于语音转写；模型不在时才退回本机 SenseVoice 服务（默认 `http://127.0.0.1:8003`）
 
 ## 安装
 
@@ -88,10 +88,15 @@ py -3.13 -m venv .venv
 .\wechat.cmd search --keyword "关键词" --deep           # 索引缺失时补解码正文
 .\wechat.cmd export --user "精确会话名" --limit 100 --output ".\会话.txt"
 .\wechat.cmd export --user "群名" --decrypt-images --output ".\群聊.json" --json
-.\wechat.cmd read --user "某某" --transcribe-voice --save-voice ".\语音\"   # 语音转文字 + 存 WAV
+.\wechat.cmd read --user "某某" --transcribe-voice               # 语音转文字 + 自动存 WAV
+.\wechat.cmd read --user "某某" --transcribe-voice --save-voice ".\语音\"   # 指定 WAV 目录
 ```
 
-语音行会长这样：`[语音] 24秒（语音文件：.\语音\20261126_130633_17003.wav）: 转写出来的话`。WAV 可以直接双击播放，不需要 ASR 服务；转写需要本机 SenseVoice 在跑。
+语音行会长这样：`[语音 24 秒] 转写出来的话`，不带编号。JSON 每条带 `detail.voice_path`，顶层另有 `voices` 数组（`index`、`day`、`time`、`sender`、`duration_ms`、`path`、`transcript`），`index` 是当天第几条，等于正文行号；Agent 用它在末尾渲染 `[#7 · 10:07:52 · 24 秒](D:/…/x.wav)`，点开就听。图片同理，末尾用 `#16 · 10:22:12  ![](D:/…/x.jpg)` 直接显示缩略图。引用一条语音时会补回时长（`└ 引用 某人：[语音 41 秒]`，按 `svr_id` 回查），识别结果句尾多余的逗号会收成句号，但用词不做改动。
+
+媒体目录有一层保护：`--save-voice` / `--decrypt-images` 指到 `.codex\visualizations`、`temp` 这类缓存目录时，会自动改写到默认导出目录并在 stderr 说明原因——缓存目录会被清掉，写进去的链接很快就失效。
+
+识别默认在**本进程内**完成（`--asr-mode auto`）：模型目录在就用内置 `sherpa-onnx`，不占端口、不需要常驻服务，命令结束内存就释放；代价是每次带语音的调用多 2–3 秒模型加载。想走外部服务用 `--asr-mode http --asr-url ...`，模型换位置用 `--asr-model <目录>`。用 `--transcribe-voice` 时 WAV 默认一起落盘，要关掉用 `--no-save-voice`——只转文字不留音频，用户就听不到原声了。
 
 要点：
 
@@ -128,10 +133,13 @@ py -3.13 -m venv .venv
 PATH 里的 `ffmpeg` 需要带 `libx265`。可以用 `ffmpeg -hide_banner -encoders | findstr libx265` 自查。
 
 **语音转写没结果**
-需要本机 SenseVoice 在跑。服务不可达时该条会跳过并提示，不影响其余导出，也不影响 `--save-voice` 的 WAV 落盘。
+先看提示里的后端：`Voice: N transcribed (local)` 是进程内识别，`(http)` 才是本机服务。进程内模式找不到模型时，会按 `--asr-model <目录>`、默认的 `..\sensevoice-local\models\...` 顺序找，都没有才退回 HTTP。识别失败只跳过那一条，不影响其余导出，也不影响 WAV 落盘。
+
+**在 Codex 沙箱里读不到语音服务**
+Windows 的沙箱会拦回环连接，`127.0.0.1:8003` 在沙箱里必然超时，靠常驻服务或开机自启都解决不了。用默认的 `--asr-mode auto`（模型在就走进程内）或显式 `--asr-mode local`，不需要放开网络、也不需要每次点提权批准。
 
 **想听语音原声**
-加 `--save-voice`，语音会解成 16k 单声道 WAV，路径写在正文行尾和 JSON 的 `detail.voice_path`。这一步纯本地解码，不依赖识别服务。
+`--transcribe-voice` 默认同时落盘：语音解成 16k 单声道 WAV，路径进 JSON 的 `detail.voice_path` 和顶层 `voices`，正文只留 `[语音 24 秒]`（代码块里链接点不动，路径不进正文）。只想转文字不留音频用 `--no-save-voice`。图片默认也会解密，落盘目录是 `<输出>_images` 或 `~\Documents\wechat_chat_exports\<会话>_images`，默认每次最多 20 张（`--image-limit`），不想解用 `--no-images`。
 
 ## 项目结构
 
